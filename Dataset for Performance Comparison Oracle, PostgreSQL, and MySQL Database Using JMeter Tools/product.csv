@@ -1,0 +1,5 @@
+"ProductID","Product_name","CategoryID","Size","QtyID","Stock","Price_product"
+PR001,Gemilang Gelas 240ml,G001,"240 ml",D001,1000000,20000
+PR002,Gemilang Botol 600ml,B001,"600 ml",D002,1000000,43000
+PR003,Gemilang Botol 1500ml,B002,"1500 ml",D003,1000000,55000
+PR004,Gemilang Galon 1900ml,GL001,"1900 ml",G001,1000000,65000
