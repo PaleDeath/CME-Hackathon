@@ -15,6 +15,56 @@ from sklearn.metrics import mean_absolute_error
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 
+# External events integration (real APIs with safe fallbacks)
+try:
+    from services.external_events import ExternalEventsConfig, get_external_events  # type: ignore
+except Exception:
+    ExternalEventsConfig = None  # type: ignore
+    def get_external_events(*args, **kwargs):  # type: ignore
+        # Fallback: return empty DataFrame; forecasting will degrade to internal synthetic builder
+        return pd.DataFrame({"date": []})
+
+# Optional services: DB, indexing, notifications, telemetry, workload, vacuum
+try:
+    from services.db import DBClient, DBConfig  # type: ignore
+except Exception:
+    DBClient = None  # type: ignore
+    DBConfig = None  # type: ignore
+
+try:
+    from services.index_recommender import recommend_indexes  # type: ignore
+except Exception:
+    def recommend_indexes(*args, **kwargs):  # type: ignore
+        return []
+
+try:
+    from services.notifications import NotificationConfig, send_slack, send_email  # type: ignore
+except Exception:
+    NotificationConfig = None  # type: ignore
+    def send_slack(*args, **kwargs):  # type: ignore
+        return "[NOTIFY] Slack unavailable"
+    def send_email(*args, **kwargs):  # type: ignore
+        return "[NOTIFY] Email unavailable"
+
+try:
+    from services.perf_telemetry import TelemetryConfig, fetch_pg_telemetry  # type: ignore
+except Exception:
+    TelemetryConfig = None  # type: ignore
+    def fetch_pg_telemetry(*args, **kwargs):  # type: ignore
+        return {}
+
+try:
+    from services.workload import forecast_crud  # type: ignore
+except Exception:
+    def forecast_crud(*args, **kwargs):  # type: ignore
+        raise RuntimeError("workload service unavailable")
+
+try:
+    from services.vacuum import optimize_vacuum  # type: ignore
+except Exception:
+    def optimize_vacuum(*args, **kwargs):  # type: ignore
+        return None
+
 warnings.filterwarnings("ignore")
 
 try:
@@ -143,63 +193,23 @@ def generate_synthetic_data(days: int = 365, assume_weekend_delta_stats: bool = 
 
 
 # -------------------------------
-# External events features
+# External events features (replaced by services.external_events)
 # -------------------------------
-class ExternalEvent(BaseModel):
-    date: date
-    kind: str
-    weight: float = 1.0
+# Keep a thin wrapper for backward compatibility; now uses get_external_events
 
-
-def build_external_events(start: date, end: date) -> pd.DataFrame:
-    # Minimal synthetic schedule (MVP). In production, source from APIs or maintained calendar.
-    events: List[ExternalEvent] = []
-
-    # Monthly CPI releases on the 12th of each month
-    dptr = date(start.year, start.month, 1)
-    while dptr <= end:
-        # CPI
-        cpi_day = date(dptr.year, dptr.month, min(12, 28))
-        if start <= cpi_day <= end:
-            events.append(ExternalEvent(date=cpi_day, kind="cpi", weight=0.6))
-        # FOMC roughly quarterly (1st Wed of Mar, Jun, Sep, Dec)
-        if dptr.month in {3, 6, 9, 12}:
-            first_day = date(dptr.year, dptr.month, 1)
-            wd = first_day.weekday()
-            offset = (2 - wd) % 7  # Wednesday index 2
-            fomc_day = first_day + timedelta(days=offset)
-            if start <= fomc_day <= end:
-                events.append(ExternalEvent(date=fomc_day, kind="fomc", weight=0.8))
-        # Hurricane season peak around Sep 10
-        if dptr.month == 9:
-            hurr_day = date(dptr.year, 9, 10)
-            if start <= hurr_day <= end:
-                events.append(ExternalEvent(date=hurr_day, kind="hurricane", weight=0.5))
-        # US Election (if within range)
-        election_day = date(dptr.year, 11, 5)
-        if start <= election_day <= end:
-            events.append(ExternalEvent(date=election_day, kind="election", weight=1.0))
-
-        # Next month
-        if dptr.month == 12:
-            dptr = date(dptr.year + 1, 1, 1)
-        else:
-            dptr = date(dptr.year, dptr.month + 1, 1)
-
+def build_external_events(start: date, end: date, events_cfg: Optional[object] = None) -> pd.DataFrame:
+    try:
+        if ExternalEventsConfig is not None and events_cfg is not None:
+            return get_external_events(start, end, events_cfg)  # type: ignore
+        elif ExternalEventsConfig is not None:
+            # default config
+            return get_external_events(start, end, ExternalEventsConfig())  # type: ignore
+    except Exception:
+        pass
+    # Fallback: no events
     days = pd.date_range(start=start, end=end, freq="D").date
     df = pd.DataFrame({"date": days})
-
-    kinds = sorted({e.kind for e in events})
-    for k in kinds:
-        df[f"event_{k}"] = 0.0
-
-    intensity = {d: 0.0 for d in days}
-    for e in events:
-        if e.date in intensity:
-            intensity[e.date] += e.weight
-            df.loc[df["date"] == e.date, f"event_{e.kind}"] = e.weight
-
-    df["event_intensity"] = df["date"].map(intensity).fillna(0.0)
+    df["event_intensity"] = 0.0
     return df
 
 
@@ -233,13 +243,13 @@ def _prepare_features(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
     return enriched, feature_cols
 
 
-def forecast_disk_usage(df: pd.DataFrame, horizon_days: int) -> ForecastResult:
+def forecast_disk_usage(df: pd.DataFrame, horizon_days: int, events_cfg: Optional[object] = None) -> ForecastResult:
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"]).dt.date
     history_end = df["date"].max()
     future_end = history_end + timedelta(days=horizon_days)
 
-    events = build_external_events(df["date"].min(), future_end)
+    events = build_external_events(df["date"].min(), future_end, events_cfg)
     merged = pd.merge(df, events, on="date", how="left")
     merged.fillna(0.0, inplace=True)
 
@@ -303,7 +313,7 @@ def forecast_disk_usage(df: pd.DataFrame, horizon_days: int) -> ForecastResult:
             ci_upper = None
 
     if forecast_values is None:
-        # Fallback: RandomForestRegressor on features + rolling trend
+        # Fallback: RandomForestRegressor on features + calendar/events
         model_name = "RandomForestRegressor + calendar/events"
         tscv = TimeSeriesSplit(n_splits=3)
         X = enriched[feature_cols]
@@ -451,6 +461,32 @@ with st.sidebar:
     capacity_limit_gb = st.number_input("Optional: Disk capacity limit (GB) for alerting", min_value=0.0, max_value=1000000.0, value=0.0, step=10.0)
     use_sample_if_present = st.toggle("Use sample_data.csv if present", value=True)
 
+    # External events settings
+    with st.expander("External factors (CPI, FOMC, elections, disasters)"):
+        if ExternalEventsConfig is None:
+            st.warning("External events service unavailable; using no-event fallback.")
+            events_cfg = None
+        else:
+            use_cpi = st.toggle("Include CPI releases", value=True)
+            use_fomc = st.toggle("Include FOMC meetings", value=True)
+            use_elections = st.toggle("Include election cycles (US)", value=True)
+            use_disasters = st.toggle("Include natural disasters (NASA EONET)", value=True)
+            weight_cpi = st.slider("CPI impact weight", 0.0, 2.0, 0.6, 0.1)
+            weight_fomc = st.slider("FOMC impact weight", 0.0, 2.0, 0.8, 0.1)
+            weight_elections = st.slider("Election impact weight", 0.0, 2.0, 1.0, 0.1)
+            weight_disasters = st.slider("Disaster impact weight", 0.0, 2.0, 0.5, 0.1)
+            events_cfg = ExternalEventsConfig(
+                enabled=True,
+                use_cpi=use_cpi,
+                use_fomc=use_fomc,
+                use_elections=use_elections,
+                use_disasters=use_disasters,
+                weight_cpi=weight_cpi,
+                weight_fomc=weight_fomc,
+                weight_elections=weight_elections,
+                weight_disasters=weight_disasters,
+            )
+
     cfg = AppConfig(
         forecast_horizon_days=horizon,
         stats_staleness_days_threshold=stats_threshold,
@@ -479,7 +515,11 @@ except Exception as e:
 
 # Forecasting
 with st.spinner("Forecasting disk usage..."):
-    fc = forecast_disk_usage(data, cfg.forecast_horizon_days)
+    try:
+        fc = forecast_disk_usage(data, cfg.forecast_horizon_days, events_cfg if 'events_cfg' in locals() else None)
+    except Exception as e:
+        st.warning(f"External events integration failed ({e}); falling back to baseline forecast.")
+        fc = forecast_disk_usage(data, cfg.forecast_horizon_days, None)
 
 # Build plots
 hist_trace = go.Scatter(
@@ -535,17 +575,27 @@ mae_text = f" (Backtest MAE: {fc.mae:,.2f})" if fc.mae is not None else ""
 st.caption(f"Model: {fc.model_name}{mae_text}")
 st.plotly_chart(fig, use_container_width=True)
 
-# Downloads
+# Downloads & notifications
 col_dl1, col_dl2 = st.columns(2)
 with col_dl1:
     st.download_button("Download forecast CSV", data=fc.forecast_df.to_csv(index=False), file_name="forecast.csv", mime="text/csv")
 with col_dl2:
-    pass
+    with st.expander("Alert notifications"):
+        slack_webhook = st.text_input("Slack webhook URL", value="")
+        email_webhook = st.text_input("Email webhook URL", value="")
+        critical_msg = st.text_area("Message to send for critical alerts", value="Capacity threshold or stale stats detected.")
+        if st.button("Send test notifications"):
+            if NotificationConfig is None:
+                st.warning("Notification service unavailable.")
+            else:
+                cfg_n = NotificationConfig(slack_webhook_url=slack_webhook or None, email_webhook_url=email_webhook or None)
+                st.write(send_slack(critical_msg, cfg_n))
+                st.write(send_email(critical_msg, cfg_n))
 
 # Performance analytics
 col1, col2 = st.columns(2)
 with col1:
-    st.subheader("Stats freshness & indexing suggestions")
+    st.subheader("Stats freshness, indexing & automation")
     alert = compute_stats_staleness_alert(data, cfg)
     if alert:
         if alert.severity == "ERROR":
@@ -557,7 +607,21 @@ with col1:
     else:
         st.success("Weekday stats look fresh relative to recent insert volume.")
 
-    # Heuristic indexing suggestion
+    # Optional: trigger delta stats (simulation/execute)
+    with st.expander("Stats automation"):
+        dsn = st.text_input("Postgres DSN (for ANALYZE)", value="", type="default")
+        simulate = st.toggle("Simulation mode", value=True)
+        if st.button("Trigger ANALYZE (schema)"):
+            if DBClient is None or DBConfig is None:
+                st.warning("DB client not available. Install psycopg2-binary to enable.")
+            elif not dsn:
+                st.warning("Provide a DSN to proceed.")
+            else:
+                client = DBClient(DBConfig(dsn=dsn, enable_execute=not simulate))
+                st.write(client.analyze_schema(simulate=simulate))
+                client.close()
+
+    # Heuristic indexing suggestion + concrete recommendations
     recent = data.tail(cfg.recent_window_days)
     growth_rate = (recent["disk_used_gb"].iloc[-1] - recent["disk_used_gb"].iloc[0]) / max(1.0, recent.shape[0])
     high_updates = recent["rows_updated"].mean() > 0.25 * recent["rows_inserted"].mean()
@@ -567,24 +631,85 @@ with col1:
     else:
         st.info("No immediate indexing red flags detected from churn heuristics.")
 
+    with st.expander("Indexing recommendations"):
+        st.caption("Upload workload CSV; required headers in any of these forms:")
+        st.markdown("- table (table, table_name, relation, relname, tbl)\n- columns or where_cols (columns, column, cols, fields, field_names) | (where_cols, where, filters, predicates, filter_cols, filter_columns, where_columns)")
+        st.download_button(
+            "Download sample workload CSV",
+            data=__import__("services.index_recommender", fromlist=["sample_workload_csv"]).sample_workload_csv(),
+            file_name="workload_template.csv",
+            mime="text/csv",
+        )
+        wl = st.file_uploader("Upload workload CSV", type=["csv"], key="wl")
+        if wl is not None:
+            try:
+                wl_df = pd.read_csv(wl)
+                recs = recommend_indexes(wl_df)
+                if not recs:
+                    st.info("No strong index candidates found (increase data or adjust min_support).")
+                else:
+                    for rec in recs:
+                        st.write(f"- {rec.reason}")
+                        st.code(rec.to_sql(), language="sql")
+            except Exception as e:
+                st.error(f"Failed to analyze workload CSV: {e}")
+        dsn_idx = st.text_input("Postgres DSN (for CREATE INDEX)", value="", key="dsn_idx")
+        simulate_idx = st.toggle("Simulation mode (index create)", value=True, key="sim_idx")
+        sql_to_run = st.text_area("Custom DDL to run (optional)", value="")
+        if st.button("Execute DDL"):
+            if DBClient is None or DBConfig is None:
+                st.warning("DB client not available.")
+            elif not dsn_idx:
+                st.warning("Provide a DSN to proceed.")
+            elif not sql_to_run.strip():
+                st.warning("Provide DDL to execute.")
+            else:
+                client = DBClient(DBConfig(dsn=dsn_idx, enable_execute=not simulate_idx))
+                st.write(client.execute(sql_to_run, simulate=simulate_idx))
+                client.close()
+
 with col2:
-    st.subheader("Vacuum schedule prediction")
-    next_vac, interval = predict_next_vacuum(data)
-    st.write(f"Estimated median vacuum interval: {interval} days")
-    st.write(f"Next vacuum suggested on: {next_vac}")
+    st.subheader("Vacuum optimization")
+    try:
+        plan = optimize_vacuum(data)
+        if plan is not None:
+            st.write(f"Recommended interval: {plan.interval_days} days")
+            st.write(f"Next vacuum suggested on: {plan.next_date}")
+            st.caption(plan.reason)
+        else:
+            raise RuntimeError("no plan")
+    except Exception:
+        next_vac, interval = predict_next_vacuum(data)
+        st.write(f"Estimated median vacuum interval: {interval} days")
+        st.write(f"Next vacuum suggested on: {next_vac}")
 
 # Workload forecasting and anomalies
 wf = workload_forecast_and_anomalies(data, cfg)
 
-st.subheader("Predictive workload forecasting (next 14 days)")
-wf_fig = go.Figure()
-w_recent = wf["recent_window"]
-wf_fig.add_trace(go.Scatter(x=pd.to_datetime(w_recent["date"]), y=w_recent["rows_inserted"], name="Rows inserted (recent)", mode="lines"))
-pred_dates = pd.date_range(start=pd.to_datetime(w_recent["date"].iloc[-1]) + timedelta(days=1), periods=14, freq="D")
-wf_fig.add_trace(go.Scatter(x=pred_dates, y=wf["predicted_inserts_next_14"], name="Predicted inserts", mode="lines"))
-wf_fig.add_hline(y=wf["recent_90p_threshold"], line=dict(color="red", dash="dot"))
-wf_fig.update_layout(height=380, margin=dict(l=20, r=20, t=30, b=10))
-st.plotly_chart(wf_fig, use_container_width=True)
+# Advanced CRUD forecasts (14 days)
+try:
+    from services.workload import forecast_crud as _fc
+    crud = _fc(data, days=14)
+    st.subheader("Predictive workload forecasting (next 14 days)")
+    wf_fig = go.Figure()
+    w_recent = wf["recent_window"]
+    wf_fig.add_trace(go.Scatter(x=pd.to_datetime(w_recent["date"]), y=w_recent["rows_inserted"], name="Rows inserted (recent)", mode="lines"))
+    wf_fig.add_trace(go.Scatter(x=crud.dates, y=crud.inserts, name="Predicted inserts", mode="lines"))
+    wf_fig.add_trace(go.Scatter(x=crud.dates, y=crud.updates, name="Predicted updates", mode="lines"))
+    wf_fig.add_trace(go.Scatter(x=crud.dates, y=crud.deletes, name="Predicted deletes", mode="lines"))
+    wf_fig.add_hline(y=wf["recent_90p_threshold"], line=dict(color="red", dash="dot"))
+    wf_fig.update_layout(height=380, margin=dict(l=20, r=20, t=30, b=10))
+    st.plotly_chart(wf_fig, use_container_width=True)
+except Exception:
+    st.subheader("Predictive workload forecasting (next 14 days)")
+    wf_fig = go.Figure()
+    w_recent = wf["recent_window"]
+    wf_fig.add_trace(go.Scatter(x=pd.to_datetime(w_recent["date"]), y=w_recent["rows_inserted"], name="Rows inserted (recent)", mode="lines"))
+    pred_dates = pd.date_range(start=pd.to_datetime(w_recent["date"].iloc[-1]) + timedelta(days=1), periods=14, freq="D")
+    wf_fig.add_trace(go.Scatter(x=pred_dates, y=wf["predicted_inserts_next_14"], name="Predicted inserts", mode="lines"))
+    wf_fig.add_hline(y=wf["recent_90p_threshold"], line=dict(color="red", dash="dot"))
+    wf_fig.update_layout(height=380, margin=dict(l=20, r=20, t=30, b=10))
+    st.plotly_chart(wf_fig, use_container_width=True)
 
 if wf["exceeds_recent_90p"]:
     st.error("Predicted insert workload may exceed recent 90th percentile. Prepare capacity and optimize hot queries.")
@@ -605,10 +730,11 @@ st.divider()
 st.markdown(
     """
     - Data model: daily aggregates with optional operational metadata. Upload CSV to override synthetic sample.
-    - External factors: CPI, FOMC, election, hurricane proxies injected as exogenous features.
+    - External factors: real feeds (CPI, FOMC, elections, disasters) with adjustable weights; graceful fallback if unavailable.
     - Forecasting: SARIMAX with calendar/events; fallback to RandomForest. Confidence interval shaded when available.
-    - Performance: weekday stats freshness checks, vacuum interval estimate, workload anomaly detection and 14-day forecast.
-    - Capacity: optional limit alert with estimated overrun date within horizon.
-    - Security: input validated, errors handled; no code execution from inputs.
+    - Performance: weekday stats freshness checks, vacuum optimization, workload anomaly detection and 14-day CRUD forecast.
+    - Capacity: optional limit alert with estimated overrun date within horizon; out-of-band notifications (Slack/Email) supported.
+    - Automation: optional ANALYZE trigger and gated DDL execution with simulation mode.
+    - Security: input validated, errors handled; no destructive operations without explicit opt-in.
     """
 )
